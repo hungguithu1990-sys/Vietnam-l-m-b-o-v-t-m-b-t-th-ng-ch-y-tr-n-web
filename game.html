@@ -1,0 +1,309 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>CCTV Report System - Pro</title>
+<style>
+  *{margin:0;padding:0;box-sizing:border-box;-webkit-tap-highlight-color:transparent;user-select:none}
+  body{width:100vw;height:100vh;overflow:hidden;background:#050505;display:flex;justify-content:center;align-items:center;font-family:monospace}
+  canvas{display:block;max-width:100%;max-height:100%;object-fit:contain;box-shadow:0 0 20px rgba(0,255,0,0.1)}
+  #fileInput{display:none}
+  .loading-text { position: absolute; color: #0f0; font-size: 24px; font-weight: bold; display: none; }
+</style>
+</head>
+<body>
+<canvas id="cv"></canvas>
+<input type="file" id="fileInput" multiple accept="image/*">
+<div id="loading" class="loading-text">ĐANG NÉN VÀ XỬ LÝ ẢNH...</div>
+
+<script>
+const cv = document.getElementById('cv');
+const ctx = cv.getContext('2d');
+const W = 1280, H = 720;
+cv.width = W; cv.height = H;
+
+// ==========================================
+// HỆ THỐNG ÂM THANH
+// ==========================================
+let audioCtx = null;
+function initAudio() { if(!audioCtx) audioCtx = new (window.AudioContext||window.webkitAudioContext)(); }
+function playSound(freq, type, dur, vol=0.1) {
+  if(!audioCtx) return;
+  const osc = audioCtx.createOscillator(), gain = audioCtx.createGain();
+  osc.type = type; osc.frequency.value = freq;
+  gain.gain.setValueAtTime(vol, audioCtx.currentTime);
+  gain.gain.exponentialRampToValueAtTime(0.001, audioCtx.currentTime + dur);
+  osc.connect(gain); gain.connect(audioCtx.destination);
+  osc.start(); osc.stop(audioCtx.currentTime + dur);
+}
+
+// ==========================================
+// CẤU HÌNH CAMERA & SỰ CỐ
+// ==========================================
+const roomData = [
+  { name: 'VĂN PHÒNG' }, { name: 'HẦM XE' }, { name: 'THANG MÁY' }, { name: 'NHÀ ĂN' },
+  { name: 'KHO CHỨA' }, { name: 'SÂN SAU' }, { name: 'HÀNH LANG' }, { name: 'PHÒNG NGỦ' }
+];
+
+const anomalyTypes = [
+  { id: 'shadow', name: 'CÓ BÓNG NGƯỜI' },
+  { id: 'mutant', name: 'XUẤT HIỆN DỊ NHÂN' },
+  { id: 'glitch', name: 'CAMERA LỖI' },
+  { id: 'shift',  name: 'CAMERA SAI LỆCH' },
+  { id: 'light',  name: 'THAY ĐỔI ÁNH SÁNG' },
+  { id: 'missing',name: 'ĐỒ VẬT BIẾN MẤT' }, 
+  { id: 'new',    name: 'ĐỒ VẬT MỚI' },
+  { id: 'scene',  name: 'THAY ĐỔI KHUNG CẢNH' } 
+];
+
+let currentCam = 0, score = 0, lives = 3;
+let activeAnomaly = null, spawnTimer = 4;
+let gameOver = false, isStarted = false, isReporting = false, isSetupDone = false;
+let flash = 0, flashColor = 'rgba(255,0,0,';
+
+// Mảng chứa ảnh
+const images = {};
+
+// UI Nút bấm
+const btnW = 280, btnH = 45;
+const camButtons = roomData.map((_, i) => ({
+  x: 30 + (i % 4) * (btnW + 15), y: 560 + Math.floor(i / 4) * (btnH + 10), 
+  w: btnW, h: btnH, index: i
+}));
+const reportBtn = { x: W/2 - 150, y: 670, w: 300, h: 40 };
+
+// ==========================================
+// XỬ LÝ NẠP & NÉN ẢNH (QUAN TRỌNG)
+// ==========================================
+document.getElementById('fileInput').addEventListener('change', function(e) {
+  const files = e.target.files;
+  if(files.length !== 8) {
+    alert("Vui lòng chọn đúng 8 bức ảnh (từ 1 đến 8)!");
+    return;
+  }
+  
+  // Sắp xếp ảnh theo tên
+  const sortedFiles = Array.from(files).sort((a,b) => a.name.localeCompare(b.name, undefined, {numeric: true}));
+  document.getElementById('loading').style.display = 'block';
+  cv.style.opacity = '0.2'; // Làm mờ canvas khi đang xử lý
+  
+  let loaded = 0;
+  sortedFiles.forEach((file, index) => {
+    const reader = new FileReader();
+    reader.onload = function(event) {
+      const img = new Image();
+      img.onload = function() {
+        // NÉN ẢNH XUỐNG 1280x720 ĐỂ CHỐNG LAG VÀ TRÀN BỘ NHỚ
+        const tempCanvas = document.createElement('canvas');
+        tempCanvas.width = W;
+        tempCanvas.height = H;
+        const tCtx = tempCanvas.getContext('2d');
+        tCtx.drawImage(img, 0, 0, W, H);
+        
+        // Lưu ảnh đã nén vào mảng
+        images[index + 1] = new Image();
+        images[index + 1].src = tempCanvas.toDataURL('image/jpeg', 0.8); // Nén JPEG 80%
+        
+        loaded++;
+        if(loaded === 8) {
+          document.getElementById('loading').style.display = 'none';
+          cv.style.opacity = '1';
+          isSetupDone = true;
+          playSound(800, 'sine', 0.2, 0.1);
+        }
+      };
+      img.src = event.target.result;
+    };
+    reader.readAsDataURL(file);
+  });
+});
+
+function drawAnomaly(c, anom) {
+  c.save(); const t = performance.now() / 1000;
+  if (anom.type === 'shadow') {
+    c.fillStyle = 'rgba(0,0,0,0.9)';
+    c.beginPath(); c.ellipse(anom.x, anom.y - 60, 25, 35, 0, 0, Math.PI*2); c.fill();
+    c.beginPath(); c.moveTo(anom.x - 45, anom.y + 80); c.quadraticCurveTo(anom.x - 55, anom.y, anom.x, anom.y - 25); c.quadraticCurveTo(anom.x + 55, anom.y, anom.x + 45, anom.y + 80); c.fill();
+  } else if (anom.type === 'mutant') {
+    c.fillStyle = '#fff'; c.beginPath(); c.ellipse(anom.x, anom.y, 40, 60, 0, 0, Math.PI*2); c.fill();
+    c.fillStyle = '#000'; c.beginPath(); c.arc(anom.x - 15, anom.y - 10, 8, 0, Math.PI*2); c.arc(anom.x + 15, anom.y - 10, 8, 0, Math.PI*2); c.fill();
+    c.fillStyle = 'rgba(255,0,0,0.5)'; c.beginPath(); c.arc(anom.x, anom.y, 50 + Math.sin(t*10)*5, 0, Math.PI*2); c.fill();
+  } else if (anom.type === 'light') {
+    const grad = c.createRadialGradient(anom.x, anom.y, 10, anom.x, anom.y, 300);
+    grad.addColorStop(0, 'rgba(255, 255, 150, 0.4)'); grad.addColorStop(1, 'rgba(0,0,0,0)');
+    c.fillStyle = grad; c.fillRect(0,0,W,H);
+  } else if (anom.type === 'missing') {
+    c.fillStyle = '#000'; c.fillRect(anom.x, anom.y, 150, 150); c.strokeStyle = '#333'; c.strokeRect(anom.x, anom.y, 150, 150);
+  } else if (anom.type === 'new') {
+    c.fillStyle = '#ff00ff'; c.fillRect(anom.x, anom.y, 80, 80); c.fillStyle = '#fff'; c.font = '20px monospace'; c.fillText('NEW', anom.x+15, anom.y+45);
+  }
+  c.restore();
+}
+
+function spawnAnomaly() {
+  const roomIdx = Math.floor(Math.random() * roomData.length);
+  const typeObj = anomalyTypes[Math.floor(Math.random() * anomalyTypes.length)];
+  activeAnomaly = { roomIdx: roomIdx, timeLeft: 10, type: typeObj.id, x: Math.random() * (W - 200) + 100, y: Math.random() * (H - 400) + 150 };
+  playSound(300, 'sine', 0.2, 0.05);
+}
+
+function update(dt) {
+  if (!isStarted || gameOver || isReporting || !isSetupDone) return;
+  if (flash > 0) flash -= dt;
+  if (activeAnomaly) {
+    activeAnomaly.timeLeft -= dt;
+    if (activeAnomaly.timeLeft <= 0) {
+      activeAnomaly = null; lives--; flash = 0.5; flashColor = 'rgba(255,0,0,';
+      playSound(150, 'sawtooth', 0.4, 0.1); 
+      if (lives <= 0) { gameOver = true; playSound(80, 'sawtooth', 1.5, 0.2); }
+      spawnTimer = 4;
+    }
+  } else {
+    spawnTimer -= dt;
+    if (spawnTimer <= 0) spawnAnomaly();
+  }
+}
+
+function render() {
+  ctx.fillStyle = '#000'; ctx.fillRect(0, 0, W, H);
+  
+  if (!isSetupDone) {
+    ctx.fillStyle = '#0f0'; ctx.font = 'bold 40px monospace'; ctx.textAlign = 'center';
+    ctx.fillText('CẦN NẠP 8 CAMERA', W/2, 200);
+    ctx.fillStyle = '#fff'; ctx.font = '20px monospace';
+    ctx.fillText('Bấm nút bên dưới, chọn 8 bức ảnh (1.jpg -> 8.jpg)', W/2, 280);
+    ctx.fillStyle = 'rgba(0,255,0,0.3)'; ctx.fillRect(W/2 - 150, 400, 300, 80);
+    ctx.strokeStyle = '#0f0'; ctx.strokeRect(W/2 - 150, 400, 300, 80);
+    ctx.fillStyle = '#fff'; ctx.font = 'bold 24px monospace'; ctx.fillText('NẠP ẢNH NGAY', W/2, 450);
+    return;
+  }
+
+  if (!isStarted) {
+    ctx.fillStyle = '#0f0'; ctx.font = 'bold 50px monospace'; ctx.textAlign = 'center';
+    ctx.fillText('HỆ THỐNG GIÁM SÁT', W/2, 300);
+    ctx.fillStyle = '#fff'; ctx.font = '30px monospace'; ctx.fillText('Chạm để bắt đầu ca trực', W/2, 400);
+    return;
+  }
+
+  if (images[currentCam + 1]) {
+    if (activeAnomaly && activeAnomaly.roomIdx === currentCam && activeAnomaly.type === 'shift') {
+      ctx.drawImage(images[currentCam + 1], 40, 30, W, H);
+    } else {
+      ctx.drawImage(images[currentCam + 1], 0, 0, W, H);
+    }
+  }
+
+  if (activeAnomaly && activeAnomaly.roomIdx === currentCam) {
+    if (activeAnomaly.type !== 'shift') drawAnomaly(ctx, activeAnomaly);
+    if (activeAnomaly.type === 'glitch') {
+      for(let i=0; i<80; i++) { ctx.fillStyle = `rgba(255,255,255,${Math.random()*0.6})`; ctx.fillRect(Math.random()*W, Math.random()*H, Math.random()*100, Math.random()*5); }
+    }
+    if (activeAnomaly.type === 'scene') { ctx.fillStyle = 'rgba(255,0,0,0.3)'; ctx.fillRect(0,0,W,H); }
+    ctx.fillStyle = 'rgba(255,50,50,0.8)'; ctx.fillRect(0, 0, W * (activeAnomaly.timeLeft / 10), 8);
+  }
+
+  ctx.fillStyle = 'rgba(0,0,0,0.15)';
+  for(let i=0; i<H; i+=4) ctx.fillRect(0, i, W, 2);
+
+  ctx.fillStyle = '#0f0'; ctx.font = 'bold 24px monospace'; ctx.textAlign = 'left';
+  ctx.fillText('ĐIỂM: ' + score, 30, 40); ctx.fillText('MẠNG: ' + '♥'.repeat(lives), 30, 80);
+  ctx.textAlign = 'right'; ctx.fillText(roomData[currentCam].name, W - 30, 40);
+
+  camButtons.forEach(btn => {
+    ctx.fillStyle = btn.index === currentCam ? 'rgba(0,255,0,0.3)' : 'rgba(0,0,0,0.7)';
+    ctx.fillRect(btn.x, btn.y, btn.w, btn.h);
+    ctx.strokeStyle = btn.index === currentCam ? '#0f0' : '#444'; ctx.strokeRect(btn.x, btn.y, btn.w, btn.h);
+    ctx.fillStyle = btn.index === currentCam ? '#0f0' : '#aaa'; ctx.textAlign = 'center'; ctx.font = 'bold 14px monospace';
+    ctx.fillText(roomData[btn.index].name, btn.x + btn.w/2, btn.y + 28);
+  });
+
+  if (!isReporting && !gameOver) {
+    ctx.fillStyle = 'rgba(255, 30, 30, 0.8)'; ctx.fillRect(reportBtn.x, reportBtn.y, reportBtn.w, reportBtn.h);
+    ctx.strokeStyle = '#fff'; ctx.strokeRect(reportBtn.x, reportBtn.y, reportBtn.w, reportBtn.h);
+    ctx.fillStyle = '#fff'; ctx.font = 'bold 20px monospace'; ctx.textAlign = 'center';
+    ctx.fillText('BÁO CÁO SỰ CỐ', reportBtn.x + reportBtn.w/2, reportBtn.y + 28);
+  }
+
+  if (flash > 0) { ctx.fillStyle = flashColor + flash + ')'; ctx.fillRect(0, 0, W, H); }
+
+  if (isReporting) {
+    ctx.fillStyle = 'rgba(0,0,0,0.95)'; ctx.fillRect(0, 0, W, H);
+    ctx.fillStyle = '#fff'; ctx.font = 'bold 30px monospace'; ctx.textAlign = 'center';
+    ctx.fillText('LOẠI SỰ CỐ BẠN PHÁT HIỆN LÀ GÌ?', W/2, 80);
+    const cols = 2, itemW = 450, itemH = 60;
+    anomalyTypes.forEach((type, i) => {
+      const bx = W/2 - itemW - 10 + (i % cols) * (itemW + 20), by = 150 + Math.floor(i / cols) * (itemH + 20);
+      ctx.fillStyle = 'rgba(255,255,255,0.1)'; ctx.fillRect(bx, by, itemW, itemH);
+      ctx.strokeStyle = '#0f0'; ctx.strokeRect(bx, by, itemW, itemH);
+      ctx.fillStyle = '#0f0'; ctx.font = '20px monospace'; ctx.fillText(type.name, bx + itemW/2, by + 38);
+    });
+    ctx.fillStyle = 'rgba(255,0,0,0.5)'; ctx.fillRect(W/2 - 100, 620, 200, 50);
+    ctx.strokeStyle = '#fff'; ctx.strokeRect(W/2 - 100, 620, 200, 50);
+    ctx.fillStyle = '#fff'; ctx.fillText('HỦY BỎ', W/2, 652);
+  }
+
+  if (gameOver) {
+    ctx.fillStyle = 'rgba(0,0,0,0.9)'; ctx.fillRect(0, 0, W, H);
+    ctx.fillStyle = '#f00'; ctx.font = 'bold 60px monospace'; ctx.textAlign = 'center';
+    ctx.fillText('MẤT TÍN HIỆU', W/2, H/2 - 50);
+    ctx.fillStyle = '#0f0'; ctx.font = '30px monospace'; ctx.fillText('Điểm: ' + score, W/2, H/2 + 20);
+    ctx.fillStyle = '#fff'; ctx.fillText('Chạm để chơi lại', W/2, H/2 + 80);
+  }
+}
+
+cv.addEventListener('pointerdown', e => {
+  e.preventDefault(); initAudio(); 
+  const rect = cv.getBoundingClientRect();
+  const x = (e.clientX - rect.left) * (W / rect.width);
+  const y = (e.clientY - rect.top) * (H / rect.height);
+
+  if (!isSetupDone) {
+    if (x >= W/2 - 150 && x <= W/2 + 150 && y >= 400 && y <= 480) { document.getElementById('fileInput').click(); }
+    return;
+  }
+
+  if (!isStarted) { isStarted = true; return; }
+  if (gameOver) { score = 0; lives = 3; gameOver = false; activeAnomaly = null; spawnTimer = 2; currentCam = 0; isReporting = false; return; }
+
+  if (isReporting) {
+    if (x >= W/2 - 100 && x <= W/2 + 100 && y >= 620 && y <= 670) { isReporting = false; playSound(200, 'square', 0.1, 0.05); return; }
+    const cols = 2, itemW = 450, itemH = 60;
+    for (let i = 0; i < anomalyTypes.length; i++) {
+      const bx = W/2 - itemW - 10 + (i % cols) * (itemW + 20), by = 150 + Math.floor(i / cols) * (itemH + 20);
+      if (x >= bx && x <= bx + itemW && y >= by && y <= by + itemH) {
+        if (activeAnomaly && activeAnomaly.roomIdx === currentCam && anomalyTypes[i].id === activeAnomaly.type) {
+          score += 150; activeAnomaly = null; spawnTimer = Math.max(1, 4 - (score / 1000));
+          playSound(800, 'sine', 0.1, 0.1); setTimeout(()=>playSound(1200, 'sine', 0.2, 0.1), 100);
+          flash = 0.2; flashColor = 'rgba(0,255,0,';
+        } else {
+          lives--; playSound(150, 'sawtooth', 0.4, 0.1); flash = 0.5; flashColor = 'rgba(255,0,0,';
+          if (lives <= 0) gameOver = true;
+        }
+        isReporting = false; return;
+      }
+    }
+    return;
+  }
+
+  if (x >= reportBtn.x && x <= reportBtn.x + reportBtn.w && y >= reportBtn.y && y <= reportBtn.y + reportBtn.h) {
+    isReporting = true; playSound(400, 'square', 0.1, 0.05); return;
+  }
+
+  for (const btn of camButtons) {
+    if (x >= btn.x && x <= btn.x + btn.w && y >= btn.y && y <= btn.y + btn.h) {
+      if(currentCam !== btn.index) playSound(600, 'square', 0.05, 0.02);
+      currentCam = btn.index; return;
+    }
+  }
+});
+
+let last = performance.now();
+function loop(now) {
+  const dt = Math.min(0.1, (now - last) / 1000); last = now;
+  update(dt); render(); requestAnimationFrame(loop);
+}
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
